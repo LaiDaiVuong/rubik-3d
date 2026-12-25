@@ -1,0 +1,6 @@
+{
+  "name": "Rubik 3D",
+  "description": "Ứng dụng Rubik 3D trực tuyến đồ họa siêu chân thực với điều khiển chuột trực tiếp, âm thanh xoay sống động và hướng dẫn gợi ý bật tắt.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
