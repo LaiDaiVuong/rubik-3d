@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CubeAudioEngine } from './audio/cubeAudio';
 import { BottomDock } from './components/BottomDock';
+import { ScanCubeModal, ScannedApplyPayload } from './components/ScanCubeModal';
 import { FaceSolvedToast, SolvedBanner } from './components/SolvedBanner';
 import { TopBarHud } from './components/TopBarHud';
 import {
@@ -88,6 +89,27 @@ function loadSavedQuality(): GraphicsQuality {
   return 'high';
 }
 
+function getHintLabelColor(hex: string, isLight: boolean): string {
+  const mapDark: Record<string, string> = {
+    '#eef1f6': '#f8fafc',
+    '#ebb400': '#fde047',
+    '#bc121a': '#fb7185',
+    '#e65000': '#fb923c',
+    '#0042ad': '#60a5fa',
+    '#007d3c': '#4ade80',
+  };
+  const mapLight: Record<string, string> = {
+    '#eef1f6': '#1e40af',
+    '#ebb400': '#a16207',
+    '#bc121a': '#b91c1c',
+    '#e65000': '#c2410c',
+    '#0042ad': '#1d4ed8',
+    '#007d3c': '#15803d',
+  };
+  const key = hex.toLowerCase();
+  return (isLight ? mapLight[key] : mapDark[key]) ?? (isLight ? '#0f172a' : '#f8fafc');
+}
+
 export default function App() {
   const canvasMountRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<RubikSceneController | null>(null);
@@ -112,8 +134,10 @@ export default function App() {
   const [solvedFaceCount, setSolvedFaceCount] = useState(6);
 
   const [hintEnabled, setHintEnabled] = useState(false);
+  const [shiftHeld, setShiftHeld] = useState(false);
   const [dockCollapsed, setDockCollapsed] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [scanOpen, setScanOpen] = useState(false);
   const [muted, setMuted] = useState(false);
   const [finish, setFinish] = useState<CubeFinish>(() => loadSavedFinish());
   const [bgTheme, setBgTheme] = useState<BackgroundThemeId>(() => loadSavedBgTheme());
@@ -141,6 +165,9 @@ export default function App() {
   const isUndoingRef = useRef(false);
   const solvedFacesRef = useRef<Set<FaceKey>>(new Set(['px', 'nx', 'py', 'ny', 'pz', 'nz']));
   const faceToastTimerRef = useRef<number | null>(null);
+  const pendingAutoHintRef = useRef(false);
+  const scanOpenRef = useRef(false);
+  scanOpenRef.current = scanOpen;
 
   const showFaceSolvedToast = useCallback((faceColorHex: string, solvedCount: number) => {
     if (faceToastTimerRef.current !== null) {
@@ -164,6 +191,8 @@ export default function App() {
     return describeMove(solution[0], cubeSize, cubeState);
   }, [solution, cubeState, cubeSize]);
 
+  const isPrimeHint = nextHintDescriptor?.notation.includes("'") ?? false;
+
   const hintDisabled =
     phase === 'scrambling' ||
     phase === 'solving' ||
@@ -176,6 +205,36 @@ export default function App() {
       setHintEnabled(false);
     }
   }, [phase, solution.length]);
+
+  // Track Shift key state so prime-move caption hides instantly while Shift is held
+  useEffect(() => {
+    const syncDown = (e: KeyboardEvent) => {
+      if (e.key === 'Shift' || e.shiftKey) setShiftHeld(true);
+    };
+    const syncUp = (e: KeyboardEvent) => {
+      setShiftHeld(e.shiftKey);
+    };
+    const reset = () => setShiftHeld(false);
+    const onVisibility = () => {
+      if (document.hidden) setShiftHeld(false);
+    };
+    window.addEventListener('keydown', syncDown);
+    window.addEventListener('keyup', syncUp);
+    window.addEventListener('blur', reset);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('keydown', syncDown);
+      window.removeEventListener('keyup', syncUp);
+      window.removeEventListener('blur', reset);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, []);
+
+  // Re-anchor floating hint label after text or prime caption dimensions change
+  useEffect(() => {
+    if (!hintEnabled || !nextHintDescriptor) return;
+    sceneRef.current?.refreshHintAnchor();
+  }, [hintEnabled, nextHintDescriptor?.notation, isPrimeHint]);
 
   // Mirror state to document.body dataset for clean testability
   useEffect(() => {
@@ -338,6 +397,10 @@ export default function App() {
           setMoveCount(0);
           setUndoStack([]);
           setPhase('playing');
+          if (pendingAutoHintRef.current) {
+            pendingAutoHintRef.current = false;
+            setHintEnabled(!isSolved(cubeStateRef.current, size));
+          }
         } else if (phaseRef.current === 'solving') {
           const currentSolved = getSolvedFaces(cubeStateRef.current, size);
           solvedFacesRef.current = new Set(currentSolved.map((f) => f.face));
@@ -543,6 +606,80 @@ export default function App() {
     sceneRef.current?.resetCameraView();
   }, []);
 
+  const setHintLabelRef = useCallback((el: HTMLButtonElement | null) => {
+    sceneRef.current?.setHintLabelElement(el);
+  }, []);
+
+  const handleApplyScannedCube = useCallback((payload: ScannedApplyPayload) => {
+    const scene = sceneRef.current;
+    if (!scene) return;
+    const size = cubeSizeRef.current;
+    audioRef.current?.unlock();
+
+    setShowSolvedBanner(false);
+    setFaceToast((prev) => ({ ...prev, visible: false }));
+    setIsNewBest(false);
+    setUndoStack([]);
+    moveCountRef.current = 0;
+    setMoveCount(0);
+    elapsedRef.current = 0;
+    setElapsedMs(0);
+    timerStartRef.current = null;
+
+    if (!payload.supportsAutoSolve) {
+      // 4×4 photo scan: apply exact sticker colors directly onto the 3D cube
+      scene.setCubeState(payload.targetState);
+      cubeStateRef.current = payload.targetState;
+      moveHistoryRef.current = [];
+      const currentSolved = getSolvedFaces(payload.targetState, size);
+      solvedFacesRef.current = new Set(currentSolved.map((f) => f.face));
+      setSolvedFaceCount(currentSolved.length);
+      setCubeState(payload.targetState);
+      setMoveHistory([]);
+      setHintEnabled(false);
+      wasScrambledRef.current = currentSolved.length < 6;
+      setPhase(currentSolved.length === 6 ? 'solved' : 'playing');
+      return;
+    }
+
+    if (payload.solutionMoves.length === 0) {
+      // Already solved cube scanned
+      const fresh = createSolvedCube(size);
+      scene.resetCubeVisuals();
+      cubeStateRef.current = fresh;
+      moveHistoryRef.current = [];
+      solvedFacesRef.current = new Set(['px', 'nx', 'py', 'ny', 'pz', 'nz']);
+      setSolvedFaceCount(6);
+      setCubeState(fresh);
+      setMoveHistory([]);
+      setHintEnabled(false);
+      wasScrambledRef.current = false;
+      setPhase('solved');
+      setShowSolvedBanner(true);
+      scene.triggerGrandVictoryEffect();
+      audioRef.current?.playGrandVictoryFanfare();
+      return;
+    }
+
+    // Start from solved cube and smoothly animate the exact scramble sequence into the photo state
+    const scrambleMoves = [...payload.solutionMoves].reverse().map(invertMove);
+    const fresh = createSolvedCube(size);
+    scene.resetCubeVisuals();
+    cubeStateRef.current = fresh;
+    moveHistoryRef.current = [];
+    solvedFacesRef.current = new Set(['px', 'nx', 'py', 'ny', 'pz', 'nz']);
+    wasScrambledRef.current = true;
+    pendingAutoHintRef.current = true;
+    setHintEnabled(false);
+    phaseRef.current = 'scrambling';
+    setPhase('scrambling');
+
+    const stepMs = size === 2 ? 125 : 105;
+    for (const move of scrambleMoves) {
+      scene.enqueueMove(move, { durationMs: stepMs, isScramble: true });
+    }
+  }, []);
+
   // Keyboard controls: WCA face notation (R U F L D B + M E S on 3x3 + Shift), Arrows for orbit, Space for hint step, H for hint toggle, Z for undo
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -552,6 +689,25 @@ export default function App() {
 
       const scene = sceneRef.current;
       if (!scene) return;
+
+      if (e.key === 'Escape') {
+        if (scanOpenRef.current) {
+          setScanOpen(false);
+          return;
+        }
+        if (phaseRef.current === 'solving') {
+          e.preventDefault();
+          scene.clearQueue();
+          setCubeState(cubeStateRef.current);
+          setMoveHistory(moveHistoryRef.current);
+          setPhase(isSolved(cubeStateRef.current, cubeSizeRef.current) ? 'ready' : 'playing');
+          return;
+        }
+        setSettingsOpen(false);
+        return;
+      }
+
+      if (scanOpenRef.current) return;
 
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
@@ -574,15 +730,16 @@ export default function App() {
         return;
       }
 
-      const lower = e.key.toLowerCase();
+      const codeKey = e.code && /^Key[A-Z]$/.test(e.code) ? e.code.slice(3) : '';
+      const upper = codeKey || e.key.toUpperCase();
 
-      if (lower === 'h') {
+      if (upper === 'H') {
         e.preventDefault();
         handleToggleHint();
         return;
       }
 
-      if (lower === 'z') {
+      if (upper === 'Z') {
         e.preventDefault();
         handleUndo();
         return;
@@ -596,21 +753,7 @@ export default function App() {
         return;
       }
 
-      if (e.key === 'Escape') {
-        if (phaseRef.current === 'solving') {
-          e.preventDefault();
-          scene.clearQueue();
-          setCubeState(cubeStateRef.current);
-          setMoveHistory(moveHistoryRef.current);
-          setPhase(isSolved(cubeStateRef.current, cubeSizeRef.current) ? 'ready' : 'playing');
-          return;
-        }
-        setSettingsOpen(false);
-        return;
-      }
-
-      // WCA standard move keys adapted to current cube size
-      const upper = e.key.toUpperCase();
+      // WCA standard move keys adapted to current cube size (hold Shift for prime/counter-clockwise moves)
       if (['R', 'L', 'U', 'D', 'F', 'B', 'M', 'E', 'S'].includes(upper)) {
         if (phaseRef.current === 'scrambling' || phaseRef.current === 'solving') return;
         const sizeMoves = getStandardMovesForSize(cubeSizeRef.current);
@@ -636,9 +779,50 @@ export default function App() {
       {/* Isolated Full-Viewport WebGL Canvas Container */}
       <div
         ref={canvasMountRef}
-        className="h-full w-full cursor-grab active:cursor-grabbing"
+        className="relative z-0 h-full w-full cursor-grab active:cursor-grabbing"
         aria-label={`Khối Rubik 3D ${cubeSize}x${cubeSize} tương tác`}
       />
+
+      {/* Oversized floating notation letter positioned near the rotating face outside the cube */}
+      {hintEnabled && !hintDisabled && nextHintDescriptor && (
+          <button
+            ref={setHintLabelRef}
+            type="button"
+            data-testid="hint-floating-notation"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              handleExecuteHintStep();
+            }}
+            aria-label={
+              isPrimeHint
+                ? `Xoay ${nextHintDescriptor.notation} (Giữ Shift để xoay ngược)`
+                : `Xoay ${nextHintDescriptor.notation}`
+            }
+            style={{
+              opacity: 0,
+              color: getHintLabelColor(nextHintDescriptor.faceColorHex, isLight),
+              textShadow: isLight
+                ? '0 2px 10px rgba(255,255,255,0.88)'
+                : '0 4px 20px rgba(0,0,0,0.75), 0 0 2px rgba(0,0,0,0.85)',
+            }}
+            className="pointer-events-auto fixed left-0 top-0 z-10 flex flex-col items-center select-none bg-transparent border-0 p-1.5 cursor-pointer active:scale-95 focus-visible:outline-2 focus-visible:outline-amber-400 rounded-lg"
+          >
+            <span className="text-6xl sm:text-7xl font-black leading-none tracking-tighter">
+              {nextHintDescriptor.notation}
+            </span>
+            {isPrimeHint && (
+              <span
+                data-testid="hint-shift-caption"
+                aria-hidden={shiftHeld}
+                className={`mt-1 whitespace-nowrap text-xs sm:text-[13px] font-medium tracking-normal transition-opacity duration-150 ${
+                  isLight ? 'text-slate-600' : 'text-slate-300'
+                } ${shiftHeld ? 'opacity-0' : 'opacity-90'}`}
+              >
+                Giữ Shift để xoay ngược
+              </span>
+            )}
+          </button>
+        )}
 
       {/* Minimal Top HUD + Centered Solved 3D Mode Icons + Corner Settings Gear */}
       <TopBarHud
@@ -698,8 +882,21 @@ export default function App() {
           onScramble={handleScramble}
           onUndo={handleUndo}
           onResetCamera={handleResetCamera}
+          onOpenScan={() => {
+            setSettingsOpen(false);
+            setScanOpen(true);
+          }}
         />
       </div>
+
+      {/* 6-Face Camera & Photo Upload Scanner Modal */}
+      <ScanCubeModal
+        open={scanOpen}
+        cubeSize={cubeSize}
+        isLight={isLight}
+        onClose={() => setScanOpen(false)}
+        onApply={handleApplyScannedCube}
+      />
     </main>
   );
 }

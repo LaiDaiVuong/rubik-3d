@@ -1,4 +1,5 @@
 import {
+  Camera,
   ChevronDown,
   ChevronUp,
   Compass,
@@ -21,6 +22,7 @@ interface BottomDockProps {
   onScramble: () => void;
   onUndo: () => void;
   onResetCamera: () => void;
+  onOpenScan: () => void;
 }
 
 export function BottomDock({
@@ -37,6 +39,7 @@ export function BottomDock({
   onScramble,
   onUndo,
   onResetCamera,
+  onOpenScan,
 }: BottomDockProps) {
   const iconBtnBase =
     'flex h-10 w-10 sm:h-11 sm:w-11 items-center justify-center rounded-xl transition-colors cursor-pointer shrink-0 disabled:opacity-35 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400';
@@ -87,6 +90,22 @@ export function BottomDock({
           data-testid="bottom-dock"
           className={`pointer-events-auto flex items-center gap-1 sm:gap-1.5 rounded-2xl border px-2 py-1.5 max-w-[94vw] ${surfaceCls}`}
         >
+          {/* Scan 6 Faces from Photos / Camera */}
+          <button
+            type="button"
+            disabled={isScrambling || isAutoSolving}
+            data-testid="scan-btn"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onOpenScan();
+            }}
+            aria-label="Quét ảnh 6 mặt"
+            title="Quét ảnh 6 mặt"
+            className={`${iconBtnBase} ${neutralBtn}`}
+          >
+            <Camera className="h-[19px] w-[19px]" aria-hidden="true" />
+          </button>
+
           {/* Scramble */}
           <button
             type="button"

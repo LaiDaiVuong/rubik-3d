@@ -11,6 +11,7 @@ import {
   CubeFinish,
   CubeMove,
   CubeSize,
+  CubeState,
   DEFAULT_BG_THEME,
   FACE_COLORS,
   FaceColor,
@@ -194,6 +195,7 @@ export class RubikSceneController {
   private cubies: CubieMeshRecord[] = [];
   private interactableMeshes: THREE.Object3D[] = [];
   private hintGroup: THREE.Group | null = null;
+  private hintLabelEl: HTMLElement | null = null;
   private currentHintKey = '';
   private lastHintMove: CubeMove | null = null;
   private lastHintAccent = '#f5c400';
@@ -478,7 +480,7 @@ export class RubikSceneController {
     this.scene.add(contactShadow);
   }
 
-  private buildCubies(): void {
+  private buildCubies(customState?: CubeState): void {
     // Clean existing cubies if resetting or switching cube size
     for (const rec of this.cubies) {
       this.cubeRoot.remove(rec.group);
@@ -493,11 +495,18 @@ export class RubikSceneController {
     const cubieScale = this.cubieStep / BASE_CUBIE_STEP;
     const tileOffset = 0.456;
 
+    const stateLookup = customState
+      ? new Map(customState.map((c) => [`${c.x},${c.y},${c.z}`, c]))
+      : null;
+
     for (let x = 0; x < size; x++) {
       for (let y = 0; y < size; y++) {
         for (let z = 0; z < size; z++) {
           // Skip interior invisible cubies (center occupied by internal metallic core)
           if (isInteriorCoord(x, y, z, size)) continue;
+
+          const customCubie = stateLookup?.get(`${x},${y},${z}`);
+          const stickers = customCubie?.stickers;
 
           const group = new THREE.Group();
           group.scale.setScalar(cubieScale);
@@ -538,15 +547,31 @@ export class RubikSceneController {
             this.interactableMeshes.push(tile);
           };
 
-          if (x === max) addTile('red', [tileOffset, 0, 0], [0, Math.PI / 2, 0]);
-          if (x === 0) addTile('orange', [-tileOffset, 0, 0], [0, -Math.PI / 2, 0]);
-          if (y === max) {
-            const isWhiteCenter = size === 3 && x === 1 && z === 1;
-            addTile('white', [0, tileOffset, 0], [-Math.PI / 2, 0, 0], isWhiteCenter);
+          if (x === max) {
+            const c = stickers?.px ?? 'red';
+            addTile(c, [tileOffset, 0, 0], [0, Math.PI / 2, 0]);
           }
-          if (y === 0) addTile('yellow', [0, -tileOffset, 0], [Math.PI / 2, 0, 0]);
-          if (z === max) addTile('blue', [0, 0, tileOffset], [0, 0, 0]);
-          if (z === 0) addTile('green', [0, 0, -tileOffset], [0, Math.PI, 0]);
+          if (x === 0) {
+            const c = stickers?.nx ?? 'orange';
+            addTile(c, [-tileOffset, 0, 0], [0, -Math.PI / 2, 0]);
+          }
+          if (y === max) {
+            const c = stickers?.py ?? 'white';
+            const isWhiteCenter = size === 3 && x === 1 && z === 1 && c === 'white';
+            addTile(c, [0, tileOffset, 0], [-Math.PI / 2, 0, 0], isWhiteCenter);
+          }
+          if (y === 0) {
+            const c = stickers?.ny ?? 'yellow';
+            addTile(c, [0, -tileOffset, 0], [Math.PI / 2, 0, 0]);
+          }
+          if (z === max) {
+            const c = stickers?.pz ?? 'blue';
+            addTile(c, [0, 0, tileOffset], [0, 0, 0]);
+          }
+          if (z === 0) {
+            const c = stickers?.nz ?? 'green';
+            addTile(c, [0, 0, -tileOffset], [0, Math.PI, 0]);
+          }
 
           this.cubeRoot.add(group);
           this.cubies.push(record);
@@ -763,9 +788,143 @@ export class RubikSceneController {
         isLightBg,
       );
       this.cubeRoot.add(this.hintGroup);
+      if (this.hintLabelEl) {
+        this.updateHintAnchor();
+      }
     }
 
     this.requestRender();
+  }
+
+  public setHintLabelElement(el: HTMLElement | null): void {
+    this.hintLabelEl = el;
+    if (el && this.lastHintMove) {
+      this.updateHintAnchor();
+    }
+  }
+
+  public refreshHintAnchor(): void {
+    if (this.hintLabelEl && this.lastHintMove) {
+      this.updateHintAnchor();
+    }
+  }
+
+  private updateHintAnchor(): void {
+    const el = this.hintLabelEl;
+    const move = this.lastHintMove;
+    if (!el || !move) return;
+
+    const width = this.container.clientWidth;
+    const height = this.container.clientHeight;
+    if (width <= 0 || height <= 0) return;
+
+    this.cubeRoot.updateMatrixWorld();
+    this.camera.updateMatrixWorld();
+
+    // 1. Project all 8 outer corners of the cube to compute exact 2D screen bounding box
+    const halfExtent = TOTAL_CUBE_SIZE / 2 + 0.14;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (let sx = -1; sx <= 1; sx += 2) {
+      for (let sy = -1; sy <= 1; sy += 2) {
+        for (let sz = -1; sz <= 1; sz += 2) {
+          _v1.set(sx * halfExtent, sy * halfExtent, sz * halfExtent);
+          _v1.applyMatrix4(this.cubeRoot.matrixWorld);
+          _v1.project(this.camera);
+          const px = (_v1.x * 0.5 + 0.5) * width;
+          const py = (-_v1.y * 0.5 + 0.5) * height;
+          if (px < minX) minX = px;
+          if (px > maxX) maxX = px;
+          if (py < minY) minY = py;
+          if (py > maxY) maxY = py;
+        }
+      }
+    }
+
+    // 2. Project cube center and outer normal of the rotating slice
+    _v1.set(0, 0, 0).applyMatrix4(this.cubeRoot.matrixWorld).project(this.camera);
+    const cx = (_v1.x * 0.5 + 0.5) * width;
+    const cy = (-_v1.y * 0.5 + 0.5) * height;
+
+    const max = this.cubeSize - 1;
+    _v2.set(0, 0, 0);
+    if (move.axis === 'x') _v2.x = move.layer >= max / 2 ? 1 : -1;
+    else if (move.axis === 'y') _v2.y = move.layer >= max / 2 ? 1 : -1;
+    else _v2.z = move.layer >= max / 2 ? 1 : -1;
+
+    if (this.cubeSize === 3 && move.layer === 1) {
+      if (move.axis === 'x') _v2.set(-1, 0, 0);
+      else if (move.axis === 'y') _v2.set(0, -1, 0);
+      else _v2.set(0, 0, 1);
+    }
+
+    _v2.multiplyScalar(halfExtent * 1.45).applyMatrix4(this.cubeRoot.matrixWorld).project(this.camera);
+    const fx = (_v2.x * 0.5 + 0.5) * width;
+    const fy = (-_v2.y * 0.5 + 0.5) * height;
+
+    let dx = fx - cx;
+    let dy = fy - cy;
+    const len = Math.hypot(dx, dy);
+    if (len < 6) {
+      dx = 0.86;
+      dy = -0.5;
+    } else {
+      dx /= len;
+      dy /= len;
+    }
+
+    // 3. Push cleanly OUTSIDE the cube's 2D bounding box along ray (dx, dy)
+    const labelHalfW = Math.max(30, (el.offsetWidth || 68) / 2);
+    const labelHalfH = Math.max(32, (el.offsetHeight || 72) / 2);
+    const pad = width < 520 ? 28 : 42;
+    const boxL = minX - pad - labelHalfW * 0.35;
+    const boxR = maxX + pad + labelHalfW * 0.35;
+    const boxT = minY - pad - labelHalfH * 0.3;
+    const boxB = maxY + pad + labelHalfH * 0.3;
+
+    const tx = dx > 1e-4 ? (boxR - cx) / dx : dx < -1e-4 ? (boxL - cx) / dx : Infinity;
+    const ty = dy > 1e-4 ? (boxB - cy) / dy : dy < -1e-4 ? (boxT - cy) / dy : Infinity;
+    const tExit = Math.min(tx, ty);
+
+    const safeMarginX = Math.max(48, labelHalfW + 16);
+    const safeTop = Math.max(96, labelHalfH + 72);
+    const safeBottom = Math.max(134, labelHalfH + 108);
+
+    let finalX = cx + dx * tExit;
+    let finalY = cy + dy * tExit;
+
+    const canPlaceLeft = boxL >= safeMarginX;
+    const canPlaceRight = boxR <= width - safeMarginX;
+
+    // On narrow portrait viewports, if clamping X pulls the letter over the cube, lift/drop cleanly outside Y bounds
+    if (finalX < safeMarginX || finalX > width - safeMarginX) {
+      finalX = THREE.MathUtils.clamp(finalX, safeMarginX, width - safeMarginX);
+      finalY = dy >= 0 ? boxB : boxT;
+    }
+
+    // On wider viewports, if vertical exit collides with TopBarHud or BottomDock, sidestep to the cube's flank
+    if ((finalY > height - safeBottom || finalY < safeTop) && (canPlaceLeft || canPlaceRight)) {
+      const preferRight =
+        Math.abs(dx) < 0.14
+          ? width - maxX >= minX
+          : dx >= 0;
+      const useRight = preferRight ? canPlaceRight : !canPlaceLeft;
+      finalX = useRight ? boxR : boxL;
+      finalY =
+        finalY > height - safeBottom
+          ? minY + (maxY - minY) * 0.78
+          : minY + (maxY - minY) * 0.22;
+    }
+
+    finalX = THREE.MathUtils.clamp(finalX, safeMarginX, width - safeMarginX);
+    finalY = THREE.MathUtils.clamp(finalY, safeTop, height - safeBottom);
+
+    el.style.left = `${finalX.toFixed(1)}px`;
+    el.style.top = `${finalY.toFixed(1)}px`;
+    el.style.transform = 'translate(-50%, -50%)';
+    el.style.opacity = '1';
   }
 
   public triggerFaceSolvedEffect(face: FaceKey, faceColorHex: string): void {
@@ -825,7 +984,7 @@ export class RubikSceneController {
     return this.activeTurn !== null || this.turnQueue.length > 0 || this.drag !== null;
   }
 
-  public resetCubeVisuals(): void {
+  public resetCubeVisuals(customState?: CubeState): void {
     this.turnQueue = [];
     if (this.activeTurn) {
       this.detachPivotWithoutSnap(this.activeTurn.cubies);
@@ -843,9 +1002,13 @@ export class RubikSceneController {
     this.cubeSwayWrapper.position.set(0, 0, 0);
     this.cubeSwayWrapper.rotation.set(0, 0, 0);
     this.celebrationFx.clear();
-    this.buildCubies();
+    this.buildCubies(customState);
     this.setHintMove(null);
     this.requestRender();
+  }
+
+  public setCubeState(state: CubeState): void {
+    this.resetCubeVisuals(state);
   }
 
   public resetCameraView(): void {
@@ -1296,6 +1459,7 @@ export class RubikSceneController {
 
       const needsMoreFrames = this.stepSimulation(dt);
       this.renderer.render(this.scene, this.camera);
+      this.updateHintAnchor();
 
       const done = () => {
         this.renderBusy = false;
